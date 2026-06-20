@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.so
+.venv/
+*.ll
+*.s
