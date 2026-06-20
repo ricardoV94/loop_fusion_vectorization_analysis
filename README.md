@@ -42,6 +42,30 @@ intermediate / single memory pass outweighs reduced unrolling. What survives fus
 
 The genuine scalar cliffs are about the **nature of the op**, not fusion eagerness:
 
+#### Mechanism: scalarize-in-place vs whole-loop poison
+
+The table below hinges on one distinction. When LLVM meets an op it can't do 4-wide, it does
+one of two things:
+
+- **scalarize in place** (libm `exp`/`log`): LLVM still vectorizes the *loop* (4 elements per
+  iteration); it just unpacks the vector for that one op, calls scalar `exp` 4×, and repacks. The
+  arithmetic on either side **stays packed**. It recognizes `exp` (widens to `@llvm.exp.v4f64`,
+  then the backend lowers the call per-lane), so only the call is scalar:
+  ```
+  vmulpd  %ymm…        ; a*b        — PACKED (4 lanes)
+  call exp ×4          ; exp(c)     — scalar, in place
+  vaddpd  %ymm…        ; a*b+exp(c) — PACKED
+  ```
+- **poison the whole loop** (cython `psi`, objmode, `inc`-scatter): the op is opaque or carries a
+  cross-iteration dependency LLVM can't reason about, so it **refuses to vectorize the loop at
+  all** — *everything* goes scalar (`vmulsd`/`vaddsd`, 1 element per iteration), dragging the
+  arithmetic down with it.
+
+So "poisons the loop? NO" means *the surrounding SIMD survives*, not that the op itself is fast.
+That's why fusing libm `exp` in is ~perf-neutral (only the call scalarizes, and fusion still saves
+a memory pass) while fusing a poison op scalarizes its vectorizable neighbors — the whole basis of
+Experiment 19.
+
 | poison tier | mechanism | cost | poisons the loop? |
 |---|---|---|---|
 | libm `exp`/`log` | LLVM widens then scalarizes the call in place | ~3 ns/call | **NO** |
