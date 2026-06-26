@@ -96,6 +96,111 @@ Same verdict as the hand-written kernel: the float32 poly is a real win even wit
 library (1.6–2.5x), while float64 loses near zero — hence float32 unconditional, float64
 gated.
 
+### log1mexp — corrected-log branch vs scalar `log1p` branch
+
+`log1mexp(x) = log1p(-exp(x))` for `x < log(0.5)`, else `log(-expm1(x))`. The PR routes the
+first branch through the corrected `log` (new) instead of scalar `log1p` (old); the second
+branch is unchanged. Branch-bound, so this never vectorizes — a scalar-only comparison.
+Speedup is `old / new`. Data spans both branches (−5..−0.01).
+
+Median of 4 trials (very stable; see the side-by-side below):
+
+| dtype | old (ms) | new (ms) | speedup |
+|---|---|---|---|
+| float64 | 86.9 | 112.5 | **0.77x (slower)** |
+| float32 | 88.3 | 78.0 | **1.13x** |
+
+**Root cause (verified): the corrected form is slow for small arguments, not because of the
+branch or the `exp`.** Run the *same* `_log1p_via_log` helper, no `exp`, no branch, varying
+only the input range (so `1+x` lands near 1 or away from it):
+
+| corrected log1p, input range | `1+x` | log1p (ms) | corrected (ms) | speedup |
+|---|---|---|---|---|
+| x ∈ (−0.5, 5) — away from 0 | spread | 70.6 | 38.8 | **1.82x faster** |
+| x ∈ (−0.37, −0.007) — near 0 | ≈1 | 39.6 | 47.3 | **0.84x slower** |
+| x ∈ (−1e-3, 1e-3) — at 0 | ≈1 | 27.8 | 62.9 | **0.44x slower** |
+
+Two effects move oppositely as the argument → 0: glibc **`log1p` gets faster** (fast
+small-arg path, `log1p(tiny)≈tiny`: 70→40→28 ms) while the corrected **`log(1+a)` gets
+slower** (glibc `log` is slow resolving the tiny mantissa deviation for `1+a` near 1:
+39→47→63 ms). So the corrected form only wins when its argument is away from 0. log1mexp's
+branch always feeds it small `a = -exp(x)` (the very-negative-x tail drives `a→0`), the slow
+regime — hence the float64 regression. Falsifications along the way: it is **not branch
+misprediction** (forcing all inputs through one branch keeps the slowdown; the mixed result
+is just the average of the two branches) and **not register pressure** (fast and slow kernels
+have identical stack-spill counts in the asm). It also does **not** recover under a vector
+library (branch-bound; Part 2 ~1.0x).
+
+> **Caveat:** the same corrected form is used unconditionally by Log1p and Softplus, and it
+> is slowest in the small-argument regime — exactly what `log1p` is for. Quantified in the
+> "small-argument exposure" section below.
+
+> **Resolution:** the corrected-`log` reuse in log1mexp was **reverted** to scalar `log1p`
+> (the Mächler form on `main`) — it regressed float64 ~20% for no accuracy gain, and the win
+> never vectorizes here. A branchless single-formula alternative (`log(-expm1(x))` everywhere)
+> is under evaluation as a possibly-better version.
+
+### Small-argument exposure of the corrected log1p (Log1p / Softplus)
+
+The corrected `_log1p_via_log` is fast for arguments away from 0 but slow near 0 (above).
+Since it is unconditional in Log1p and Softplus, here is the speed across the argument regime
+(real-lowering microkernels, no vector library, old vs new, speedup `old/new`):
+
+**log1p — old (scalar `log1p`) vs new (corrected):**
+
+| arg range | float64 | float32 |
+|---|---|---|
+| deep  (−1e-4, 1e-4) | 0.77x ⚠ | 1.29x |
+| near0 (−1e-2, 1e-2) | 0.79x ⚠ | 1.23x |
+| small (−0.1, 0.1)   | **0.57x ⚠** | 1.23x |
+| mid   (−0.5, 0.5)   | 0.91x ⚠ | 1.79x |
+| bench (−0.5, 5)     | 1.92x   | 2.80x |
+| large (0, 100)      | 1.69x   | 2.41x |
+
+**float64 log1p regresses across the whole small/moderate range (|x| ≲ 0.5), worst 0.57x at
+|x|≈0.1 — exactly the regime log1p exists for.** It only wins once inputs reach past ±0.5;
+the bench range (−0.5, 5) is dominated by that favorable tail and hides the regression.
+float32 wins everywhere (glibc `logf` is fast near 1 / `log1pf` relatively slow).
+
+**softplus — old (cascade) vs new (branchless):**
+
+| \|x\| range | float64 | float32 |
+|---|---|---|
+| small (−1, 1)      | 1.76x | 2.81x |
+| med   (−5, 5)      | 1.42x | 2.46x |
+| bench (−30, 30)    | 1.54x | 1.92x |
+| largepos (10, 30)  | 1.14x | 1.39x |
+| largeneg (−30, −10)| 1.37x | 1.72x |
+
+Softplus **never regresses** (min 1.14x): `exp` dominates its cost and the branchless form
+also drops the cascade's mispredicted branch, masking the internal log1p's small-arg slowness
+(its log1p sees `exp(-|x|)`, which → 0 for large |x|).
+
+**Implication:** float64 Log1p is the one real exposure — it regresses in its core
+small-argument regime by default. Mirroring expm1 (float32 unconditional, float64 gated on
+`numba__veclib`) would fix it: scalar `log1p` by default on float64 (no regression; the f64
+corrected payoff is vectorization, which needs a library anyway), corrected unconditionally on
+float32 (wins everywhere). Softplus needs no change.
+
+### SIMD is time-invariant — the regression is a scalar-only artifact
+
+The scalar slowdown comes from glibc's data-dependent `log`/`log1p` code paths. SIMD math
+libraries are branch-free (one polynomial for all lanes), so they are constant-time over the
+domain. Measured with libmvec wired in (`_ZGVdN4v_log` confirmed in the asm):
+
+| kernel | by input range | timing |
+|---|---|---|
+| `np.log` (libmvec vector) | near1 / near0 / mid / large | 12.2 / 12.2 / 12.2 / 12.3 ms — **flat** |
+| corrected log1p (vectorized) | deep / small / mid / bench / large | 16.3 / 16.6 / 16.3 / 16.3 / 16.4 ms — **flat** |
+| native `log1p` (scalar, no vector form) | deep / small / mid / bench / large | 27.3 / 27.7 / 43.0 / 65.2 / 62.8 ms — data-dependent |
+
+So the corrected form's 0.57x–1.9x domain swing exists **only in scalar mode**; under a vector
+library it is uniformly ~16.3 ms and beats native scalar `log1p` (27–65 ms) across the whole
+domain, small arguments included. This is exactly why the gate-on-`numba__veclib` design is
+correct: without a library the scalar data-dependence bites (use native `log1p` / scalar
+`expm1`); with one, the corrected/poly form is branch-free, time-invariant, and fastest
+everywhere. float32 wins even scalar, so it stays unconditional.
+
 ---
 
 ## Part 2 — with a vector library: SIMD speedup of the real lowerings
@@ -104,8 +209,9 @@ PyTensor lowerings timed through `pytensor.function`, no-library baseline vs lib
 Speedup is `scalar / libmvec` (**>1 = libmvec faster**). The library must be wired into
 LLVM before importing numba (`set_option("","-vector-library=LIBMVEC-X86")` +
 `load_library_permanently("libmvec.so.1")`), and `config.numba__veclib="libmvec"`.
-softplus, log1p, log1mexp now all route their log1p through the corrected `log`-based
-form (shared `_log1p_via_log`).
+softplus and log1p route their log1p through the corrected `log`-based form (shared
+`_log1p_via_log`); log1mexp was **reverted** to scalar `log1p` after this investigation
+(the corrected form regressed it on float64 — see Part 1).
 
 ### float64
 
@@ -208,6 +314,28 @@ errors to 3–5 ulp that the shipped libm-based kernel does not have. 40k sample
 - **log1mexp is sub-½-ulp** over this range (rounds to the same float as the reference
   everywhere sampled); the hard `x → 0⁻` corner is outside the tested band.
 
+### Accuracy under libmvec (the SIMD path) — a speed-for-accuracy trade
+
+With a vector library wired, the corrected/poly forms call libmvec's **vector** `log`/`exp`,
+which the GNU vector-math ABI only spec's to ~4 ulp (measured here: vector `log` 1.4–3.0 ulp,
+vector `exp` 2.4–2.8 ulp). So enabling `numba__veclib` roughly doubles the error:
+
+| op | scalar ulp | libmvec ulp |
+|---|---|---|
+| log1p (wide) f32 / f64 | 2.28 / 2.02 | **3.68 / 2.21** |
+| expm1 poly \|x\|<ln2 f32 / f64 | 1.15 / 1.07 | **1.08 / 1.09** *(stays — pure FMA)* |
+| expm1 exp \|x\|>ln2 f32 / f64 | 1.00 / 1.00 | **4.31 / 4.25** |
+| softplus f32 / f64 | 2.13 / 2.11 | **4.46 / 4.03** |
+
+- The transcendental-based parts rise to libmvec's ~4-ulp ceiling; **expm1's polynomial branch
+  stays ~1 ulp** (no transcendental) — exactly the near-0 region expm1 exists for, so the
+  degradation only hits the `|x|>ln2` branch where expm1 ≈ exp anyway.
+- The worst cases (~4–4.5 ulp) are the library spec, not a bug — but f32 softplus (4.46) and
+  f32 expm1-exp (4.31) slightly exceed 4, and the accuracy tests (`<4` for log1p) run **scalar**,
+  so they do not cover the looser libmvec regime.
+- Net: `numba__veclib` is opt-in on **both** axes — ~1 extra bit of error for the SIMD speed.
+  Default (no library) is ~1–2 ulp; veclib is ~2–4.5 ulp but fast and time-invariant.
+
 ### expm1 polynomial term count
 
 The `|x|<ln2` branch is pure FMA (no transcendental), so a numpy emulation rounds
@@ -219,3 +347,100 @@ identically to the kernel — confirming the term counts in `_expm1_numba_src`:
 | float64 | 14 → 2.01 ulp | **15 → 1.14 ulp** |
 
 Dropping one term roughly doubles the error; adding more only rounds away below eps.
+
+---
+
+## Part 4 — what each op trades **by default** (per op, per dtype)
+
+The default config wires **no vector library**. This is the bottom line: what accuracy each
+op gives up and what speed it gains *in that default state*, per dtype. ULP is old→new on the
+real numba kernels vs mpmath@60 (so the `before` is measured, not estimated). **Gating is the
+key subtlety:** float64 expm1 stays on the old scalar path by default (the poly is gated on
+`numba__veclib`), so it trades nothing; everything else is unconditional and is the default
+for both dtypes — including the corrected-`log1p` reuse inside softplus and log1mexp.
+
+| op | dtype | default lowering | ULP before→after | speed (default, no library) |
+|---|---|---|---|---|
+| log1p | float64 | new (unconditional) | 0.73 → 2.01 | **1.6–1.8x** |
+| log1p | float32 | new (unconditional) | 0.73 → 1.99 | **2.8–3.1x** |
+| expm1 | float64 | **old (gated on veclib)** | 0.81 → 0.81 *(unchanged)* | 1.0x *(unchanged)* |
+| expm1 | float32 | new (ungated) | 0.74 → 1.20 | **1.6–2.7x** |
+| softplus | float64 | new (unconditional) | 1.33 → 2.31 | 1.28x mixed / 1.0–1.1x uniform |
+| softplus | float32 | new (unconditional) | 1.27 → 2.23 | 1.13x mixed / ~0.92x uniform |
+| log1mexp | float64 | new (unconditional) | 0.00 → 0.00 *(unchanged)* | **0.77x (slower)** |
+| log1mexp | float32 | new (unconditional) | 0.00 → 0.00 *(unchanged)* | **1.13x** |
+
+Reading it:
+
+- **log1p / softplus** — the only real accuracy cost: ~1 extra ulp (≤~2.3 ulp total, both
+  dtypes), bought for a solid scalar speedup (large on float32). softplus's cost is purely
+  inherited log1p; its own uniform-sign speed is a near-tie (slight float32 regression).
+- **expm1 float64** — trades **nothing** by default: gated, so the old scalar `expm1` is what
+  ships unless a library is wired. **expm1 float32** — ~0.5 ulp worse (still ~1 ulp) for
+  1.6–2.7x; effectively free accuracy-wise, which is why it is ungated.
+- **log1mexp** — **no accuracy change at all** either dtype (the corrected-`log1p` reuse is
+  exact over this range), but the speed splits by dtype: float32 +13%, **float64 −23%**, and
+  float64 does not recover under a library (branch-bound, ~1.0x). The hard `x < log(0.5)`
+  branch exposes the corrected form's division as latency — the same helper is 1.7–1.9x
+  *faster* in the branchless Log1p loop. So the reuse is the one case that costs float64
+  speed for zero accuracy or vectorization benefit.
+
+So, to the "is ~2 ulp fair game by default" question: the ~1-ulp cost is confined to
+**log1p and softplus** (both dtypes) and **float32 expm1** (negligible there). float64 expm1
+and log1mexp give up no accuracy. The only unambiguous misfire is **float64 log1mexp**, which
+loses speed without buying anything — and was **reverted to scalar `log1p`**.
+
+---
+
+## Part 5 — what *else* can be made SIMD: a division-guard select (sigmoid)
+
+### Which scalar primitives vectorize under libmvec (x86), empirically
+
+Compiling a tight `for i: o[i] = fn(x[i])` loop per function and grepping the asm for GNU
+vector-ABI symbols (`_ZGV…`):
+
+| vectorizes (libmvec `_ZGV…`) | stays scalar |
+|---|---|
+| `exp`, `log`, `sin`, `cos`, `tan`, `pow` | `log2`, `log10`, `exp2`, `expm1`, `log1p`, `tanh`, `sinh`, `cosh`, `arc*`, `erf`, `erfc`, `gamma`, `lgamma` |
+
+(`sqrt` and `cbrt` vectorize too, via native instructions, not a libmvec call.) This matches
+the LLVM x86 TLI table — only `{sin,cos,tan,pow,exp,log}` are mapped. Everything else must be
+**rewritten in terms of those** to vectorize (what Log1p/Expm1/Softplus do).
+
+### A division blocks vectorization — and a select rescues it
+
+Rewriting via `exp`/`log` is **not** sufficient: a division in the loop body silently keeps it
+scalar. Measured (float32, libmvec wired, `_ZGV` present = vectorized):
+
+| loop body | vectorizes? |
+|---|---|
+| `exp(x)` | yes |
+| `1 + exp(x)` (exp + add) | yes |
+| `1 / exp(x)`, `exp(x)/(1+x)`, `1/(1+exp(-x))` (sigmoid) | **no — scalar** |
+| `0 if d==0 else 1/d` with `d = 1+exp(-x)` | **yes** |
+| `log(u)*x/um1` with `um1==0` select (corrected log1p) | yes |
+| `exp(x)/(1+x)` (no select) | no |
+
+**A division-guard `select` is the enabler.** The guard can be *dead* — for sigmoid
+`d = 1 + exp(-x) ≥ 1`, so `d == 0` never fires — yet its presence lets LLVM's loop vectorizer
+pull the division through and replace `exp` with the libmvec call. This is *why* `_log1p_via_log`'s
+`um1 == 0` select makes log1p/softplus vectorize; without a select the same division is scalar.
+(The exact cost-model reason isn't extractable from black-box asm.)
+
+### Payoff: a vectorizable sigmoid
+
+`sigmoid(x) = (d = 1 + exp(-x); 0 if d == 0 else 1/d)` vectorizes and is **2.74× (float64) /
+5.77× (float32)** under libmvec. The dead select is ~neutral with no library (float64 0.94×,
+float32 1.08×), so it gates like the rest (`float32 or veclib`). Accuracy 1.8 ulp scalar → 3
+ulp under libmvec (the vector `exp`). Implemented in `numba_funcify_Sigmoid`.
+
+### Candidates this opens up (each needs its own measure-first pass)
+
+- **log2 / log10** = `log(x)·c` — no division, vectorize cleanly (~2 ulp). Safe to canonicalize.
+- **exp2** = `exp(x·ln2)` — **does NOT work as a float32 helper**: the argument `x·ln2` rounds
+  in float32 and `exp` amplifies it 1:1 → ~1.7e-6 (~17 ulp) error at `x=127`, failing the
+  accuracy bar. A float64 intermediate is exact but forfeits float32 SIMD. So a dedicated
+  `exp2` earns its place — the counterexample to "log/exp bases add nothing".
+- **tanh** = `1 − 2/(exp(2x)+1)` — reciprocal-shaped, so needs the division-guard select to
+  vectorize; highest-value remaining target (activations).
+- **erf / erfc** — special functions; would need a polynomial/rational `exp` approximation.

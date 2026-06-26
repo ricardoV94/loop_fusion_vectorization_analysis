@@ -131,9 +131,9 @@ scalar libm call. Two working routes restore SIMD, neither needing a patched LLV
   TLI table doesn't cover (e.g. SLEEF on x86, which has *no* x86 TLI table).
 
 Measured **~2–3× faster than numpy** on cache-resident `exp`/`log` (compute-bound regime). The
-`softplus`/`log1p`/`expm1` lowerings get **1.2–1.7× (f64)** and **3.8–9.0× (f32)** under libmvec;
-ULP accuracy is `expm1 ≤1`, `log1p ≤2`, `softplus ~2` (it inherits log1p's error). Full numbers in
-`veclib_math_bench.md`.
+`softplus`/`log1p`/`expm1` lowerings get **1.2–1.9× (f64)** and **3.8–9.0× (f32)** under libmvec,
+and **sigmoid** (via a division-guard select) **2.7× / 5.8×**; ULP accuracy is `expm1 ≤1`,
+`log1p ≤2`, `softplus ~2` (inherits log1p's error). Full numbers in `veclib_math_bench.md`.
 
 ### The x86 libmvec coverage wall
 
@@ -149,6 +149,23 @@ So for `log1p`/`expm1` on stock x86 glibc today, **owning the vector call direct
 (`_ZGVdN4v_log1p`, prototyped at 3.7×) is the only route that both runs and gets 4-wide — which is
 why the in-tree lowerings reformulate to `exp`/`log` (covered by the MVP table) rather than calling
 `log1p`/`expm1` veclib symbols.
+
+### ⭐ A division blocks the reformulation — a guard `select` rescues it (sigmoid)
+
+Reformulating to `exp`/`log` is necessary but **not sufficient**: a division in the loop body
+silently keeps it scalar even when the transcendental is covered. `exp(x)` and `1 + exp(x)`
+vectorize, but `1/(1+exp(-x))` (sigmoid), `1/exp(x)`, and `exp(x)/(1+x)` all stay scalar. The
+fix is a **division-guard `select`**: `d = 1 + exp(-x); 0 if d == 0 else 1/d` vectorizes — and
+the guard can be *dead* (`d ≥ 1` always); it just lets the LoopVectorizer pull the division
+through. This is the same mechanism behind `_log1p_via_log`'s `um1 == 0` select — remove the
+select and the identical division goes scalar. It generalizes the "`select` stays vectorizable"
+note below to **"a `select` can *enable* vectorization a bare division would block."**
+
+Payoff: a vectorizable **sigmoid** at **2.74× (f64) / 5.77× (f32)** under libmvec, with the dead
+select ~neutral when no library is wired. Reverse caveat — `exp2` as `exp(x·ln2)` **cannot** be a
+float32 helper: the argument rounds and `exp` amplifies it (~17 ulp at `x=127`), so a dedicated
+`exp2` is justified. Empirical primitive survey (what actually fires) + numbers in
+`veclib_math_bench.md` (Part 5).
 
 ### Other confirmed results
 
